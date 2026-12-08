@@ -773,7 +773,7 @@ static GenericAgentConfig *CheckOpts(int argc, char **argv)
             else if (StringEqual(option_name, "simulate-json"))
             {
                 /* The agent changes its working directory during the run. */
-                if (!IsAbsoluteFileName(optarg))
+                if ((optarg[0] == '"') || !IsAbsoluteFileName(optarg))
                 {
                     Log(LOG_LEVEL_ERR,
                         "Invalid argument for --simulate-json, an absolute path is required, not '%s'",
