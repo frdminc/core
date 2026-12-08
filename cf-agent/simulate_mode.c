@@ -1269,33 +1269,41 @@ static bool WriteChangeReport(int fd, const char *document)
     return close(fd) == 0;
 }
 
-#ifndef __MINGW32__
 static bool IsDotComponent(const char *comp, size_t len)
 {
     return ((len == 1) && (comp[0] == '.')) ||
            ((len == 2) && (comp[0] == '.') && (comp[1] == '.'));
 }
 
-static int OpenSimulateJsonParent(const char *output_file,
-                                  const char **name_out)
+static bool ValidateSimulateJsonPath(const char *output_file)
 {
     const size_t total_len = strlen(output_file);
-    if ((total_len <= 1) || (output_file[0] != '/') ||
-        (output_file[total_len - 1] == '/'))
+    if (total_len <= 1)
     {
         errno = EINVAL;
-        return -1;
+        return false;
+    }
+#ifdef __MINGW32__
+    const bool absolute = IsWindowsNetworkPath(output_file) ||
+                          IsWindowsDiskPath(output_file);
+#else
+    const bool absolute = (output_file[0] == '/');
+#endif
+    if (!absolute || IsFileSep(output_file[total_len - 1]))
+    {
+        errno = EINVAL;
+        return false;
     }
 
-    const char *p = output_file + 1;
+    const char *p = output_file;
     while (*p != '\0')
     {
-        while (*p == '/')
+        while (IsFileSep(*p))
         {
             p++;
         }
         const char *component = p;
-        while ((*p != '\0') && (*p != '/'))
+        while ((*p != '\0') && !IsFileSep(*p))
         {
             p++;
         }
@@ -1303,23 +1311,59 @@ static int OpenSimulateJsonParent(const char *output_file,
         if (IsDotComponent(component, len))
         {
             errno = EINVAL;
-            return -1;
+            return false;
         }
+#ifndef __MINGW32__
         if (len > NAME_MAX)
         {
             errno = ENAMETOOLONG;
-            return -1;
+            return false;
         }
+#endif
+    }
+    return true;
+}
+
+#if !defined(__MINGW32__) && defined(HAVE_RENAMEAT) && \
+    defined(HAVE_UNLINKAT)
+static int OpenSimulateJsonParent(const char *output_file,
+                                 const char **name_out)
+{
+    if (!ValidateSimulateJsonPath(output_file))
+    {
+        return -1;
     }
 
     const char *slash = strrchr(output_file, '/');
     *name_out = slash + 1;
     char *parent = xstrdup(output_file);
-    parent[slash == output_file ? 1 : slash - output_file] = '\0';
-    const int dir_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    size_t parent_len = (size_t) (slash - output_file);
+    while ((parent_len > 1) && (parent[parent_len - 1] == '/'))
+    {
+        parent_len--;
+    }
+    parent[parent_len == 0 ? 1 : parent_len] = '\0';
+    const int dir_fd = safe_open(parent, O_RDONLY);
     const int error = errno;
     free(parent);
     errno = error;
+    if (dir_fd >= 0)
+    {
+        struct stat st;
+        if (fstat(dir_fd, &st) < 0)
+        {
+            const int stat_error = errno;
+            close(dir_fd);
+            errno = stat_error;
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode))
+        {
+            close(dir_fd);
+            errno = ENOTDIR;
+            return -1;
+        }
+    }
     return dir_fd;
 }
 
@@ -1355,8 +1399,7 @@ static bool PublishChangesJsonAt(int dir_fd, const char *name,
             errno = EEXIST;
             continue;
         }
-        fd = openat(dir_fd, tmp_name,
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        fd = openat(dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL,
                     CF_PERMS_DEFAULT);
         if ((fd >= 0) || (errno != EEXIST))
         {
@@ -1400,9 +1443,14 @@ static bool PublishChangesJson(const char *output_file, const char *document)
 #else
 static bool PublishChangesJson(const char *output_file, const char *document)
 {
+    if (!ValidateSimulateJsonPath(output_file))
+    {
+        return false;
+    }
     char *tmp_file = StringFormat("%s.%06d" CF_NEW, output_file,
                                   rand() % 999999);
-    int fd = safe_open_create_perms(tmp_file, O_WRONLY | O_CREAT | O_EXCL,
+    int fd = safe_open_create_perms(tmp_file,
+                                    O_WRONLY | O_CREAT | O_EXCL | O_BINARY,
                                     CF_PERMS_DEFAULT);
     const bool success = (fd >= 0) && WriteChangeReport(fd, document) &&
                          (rename(tmp_file, output_file) == 0);
@@ -1510,6 +1558,7 @@ bool WriteChangesJson(const char *output_file)
         Log(LOG_LEVEL_ERR,
             "The simulated change set contains a non-UTF-8 path");
         free(document);
+        errno = EILSEQ;
         return false;
     }
 

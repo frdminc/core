@@ -1187,8 +1187,7 @@ static void KeepControlPromises(EvalContext *ctx, const Policy *policy, GenericA
                 if ((SIMULATE_JSON_FILE != NULL) && ChrootChanges())
                 {
                     Log(LOG_LEVEL_WARNING,
-                        "Ignoring 'dryrun' in agent control while "
-                        "--simulate-json is enabled");
+                        "Ignoring 'dryrun' in agent control while --simulate-json is enabled");
                     continue;
                 }
                 EVAL_MODE = BooleanFromString(value) ? EVAL_MODE_DRY_RUN : EVAL_MODE_NORMAL;

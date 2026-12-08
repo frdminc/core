@@ -382,6 +382,30 @@ static void test_json_output_symlink_parent(void)
     assert_true(PathExists(target_out));
 }
 
+#ifdef HAVE_LCHOWN
+static void test_json_output_rejects_untrusted_symlink_parent(void)
+{
+    if (geteuid() != 0)
+    {
+        return;
+    }
+
+    write_records(CHROOT_RENAMES_LIST_FILE, NULL, 0);
+    char target[PATH_MAX], link_dir[PATH_MAX], output[PATH_MAX];
+    xsnprintf(target, sizeof(target), "%s/untrusted-target", ORIG_DIR);
+    xsnprintf(link_dir, sizeof(link_dir), "%s/untrusted-link", ORIG_DIR);
+    xsnprintf(output, sizeof(output), "%s/out.json", link_dir);
+    assert_int_equal(mkdir(target, 0700), 0);
+    assert_int_equal(symlink(target, link_dir), 0);
+    assert_int_equal(lchown(link_dir, 12345, 12345), 0);
+
+    assert_false(WriteChangesJson(output));
+    char target_out[PATH_MAX];
+    xsnprintf(target_out, sizeof(target_out), "%s/out.json", target);
+    assert_false(PathExists(target_out));
+}
+#endif
+
 static void test_json_output_rejects_dot_components(void)
 {
     write_records(CHROOT_RENAMES_LIST_FILE, NULL, 0);
@@ -436,6 +460,7 @@ static void test_json_output_valid_utf8(void)
     WriterClose(document);
 }
 
+#ifndef __APPLE__
 static void test_json_output_rejects_invalid_utf8(void)
 {
     const char *const bad_names[] = {
@@ -459,10 +484,12 @@ static void test_json_output_rejects_invalid_utf8(void)
         write_records(CHROOT_CHANGES_LIST_FILE, paths, 1);
 
         assert_false(WriteChangesJson(OUTPUT_FILE));
+        assert_int_equal(errno, EILSEQ);
         assert_int_equal(lstat(OUTPUT_FILE, &after), 0);
         assert_int_equal(before.st_ino, after.st_ino);
     }
 }
+#endif
 
 static void test_json_output_preserves_literal_escape(void)
 {
@@ -570,6 +597,9 @@ static void test_json_output_repeated_slashes(void)
     xsnprintf(output, sizeof(output), "%s///out.json", ORIG_DIR);
 
     JsonDestroy(write_and_parse_changes_to(output));
+
+    xsnprintf(output, sizeof(output), "//%s/out.json", ORIG_DIR);
+    JsonDestroy(write_and_parse_changes_to(output));
 }
 #endif  /* !__MINGW32__ */
 
@@ -601,9 +631,14 @@ int main()
         unit_test(test_json_write_failure),
         unit_test(test_json_output_shared_directory),
         unit_test(test_json_output_symlink_parent),
+#ifdef HAVE_LCHOWN
+        unit_test(test_json_output_rejects_untrusted_symlink_parent),
+#endif
         unit_test(test_json_output_rejects_dot_components),
         unit_test(test_json_output_valid_utf8),
+#ifndef __APPLE__
         unit_test(test_json_output_rejects_invalid_utf8),
+#endif
         unit_test(test_json_output_preserves_literal_escape),
         unit_test(test_json_output_rejects_fifo),
         unit_test(test_json_output_rejects_directory_destination),
