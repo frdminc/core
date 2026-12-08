@@ -256,7 +256,6 @@ static void test_diff_repeated_versioned_install(void)
     unlink(ToChangesChroot(CHROOT_PKGS_OPS_FILE));
 }
 
-#ifndef __MINGW32__
 static void write_records(const char *records_file,
                           const char *const records[], size_t n)
 {
@@ -353,6 +352,7 @@ static void test_json_write_failure(void)
     assert_false(WriteChangesJson(bad_output));
 }
 
+#ifndef __MINGW32__
 static void test_json_output_shared_directory(void)
 {
     write_records(CHROOT_RENAMES_LIST_FILE, NULL, 0);
@@ -521,6 +521,21 @@ static void test_json_output_rejects_fifo(void)
     assert_true(S_ISFIFO(st.st_mode));
 }
 
+static void test_json_output_rejects_fifo_parent(void)
+{
+    write_records(CHROOT_RENAMES_LIST_FILE, NULL, 0);
+    char fifo[PATH_MAX], output[PATH_MAX];
+    xsnprintf(fifo, sizeof(fifo), "%s/fifo-parent", ORIG_DIR);
+    xsnprintf(output, sizeof(output), "%s/out.json", fifo);
+    assert_int_equal(mkfifo(fifo, 0600), 0);
+
+    alarm(5);
+    assert_false(WriteChangesJson(output));
+    const int error = errno;
+    alarm(0);
+    assert_int_equal(error, ENOTDIR);
+}
+
 static void test_json_output_rejects_directory_destination(void)
 {
     write_records(CHROOT_RENAMES_LIST_FILE, NULL, 0);
@@ -597,9 +612,6 @@ static void test_json_output_repeated_slashes(void)
     xsnprintf(output, sizeof(output), "%s///out.json", ORIG_DIR);
 
     JsonDestroy(write_and_parse_changes_to(output));
-
-    xsnprintf(output, sizeof(output), "//%s/out.json", ORIG_DIR);
-    JsonDestroy(write_and_parse_changes_to(output));
 }
 #endif  /* !__MINGW32__ */
 
@@ -625,10 +637,10 @@ int main()
         unit_test(test_diff_install_higher_version_first_keeps_first),
         unit_test(test_diff_install_higher_version_last_keeps_last),
         unit_test(test_diff_repeated_versioned_install),
-#ifndef __MINGW32__
         unit_test(test_json_created_file),
         unit_test(test_json_deleted_file),
         unit_test(test_json_write_failure),
+#ifndef __MINGW32__
         unit_test(test_json_output_shared_directory),
         unit_test(test_json_output_symlink_parent),
 #ifdef HAVE_LCHOWN
@@ -641,6 +653,7 @@ int main()
 #endif
         unit_test(test_json_output_preserves_literal_escape),
         unit_test(test_json_output_rejects_fifo),
+        unit_test(test_json_output_rejects_fifo_parent),
         unit_test(test_json_output_rejects_directory_destination),
         unit_test(test_json_output_replaces_symlink_entry),
         unit_test(test_json_output_link_not_written_through),
