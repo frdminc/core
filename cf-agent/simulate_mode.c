@@ -28,28 +28,9 @@
 #include <stdio.h>
 #include <ctype.h>
 
-#ifdef __linux__
 #include <limits.h>
-#include <sys/vfs.h>
-#include <linux/magic.h>
-#ifndef EXT2_SUPER_MAGIC
-#define EXT2_SUPER_MAGIC 0xef53
-#endif
-#ifndef TMPFS_MAGIC
-#define TMPFS_MAGIC 0x01021994
-#endif
-#ifndef XFS_SUPER_MAGIC
-#define XFS_SUPER_MAGIC 0x58465342
-#endif
-#ifndef BTRFS_SUPER_MAGIC
-#define BTRFS_SUPER_MAGIC 0x9123683e
-#endif
-#ifndef OVERLAYFS_SUPER_MAGIC
-#define OVERLAYFS_SUPER_MAGIC 0x794c7630
-#endif
 #ifndef NAME_MAX
 #define NAME_MAX 255
-#endif
 #endif
 
 #include <logging.h>
@@ -1171,7 +1152,6 @@ bool ManifestPkgOperations()
     return true;
 }
 
-#ifdef __linux__
 static bool StatForChangeReport(const char *path, struct stat *st,
                                bool *exists)
 {
@@ -1276,22 +1256,6 @@ static bool AddChangedFilesToJson(JsonElement *files)
     return success;
 }
 
-static bool CanReplaceChangeReport(int result, const struct stat *st)
-{
-    assert(st != NULL);
-
-    if (result < 0)
-    {
-        return errno == ENOENT;
-    }
-    if (S_ISREG(st->st_mode) || S_ISLNK(st->st_mode))
-    {
-        return true;
-    }
-    errno = EINVAL;
-    return false;
-}
-
 static bool WriteChangeReport(int fd, const char *document)
 {
     const size_t length = strlen(document);
@@ -1305,78 +1269,7 @@ static bool WriteChangeReport(int fd, const char *document)
     return close(fd) == 0;
 }
 
-/* On Linux ext2/ext3/ext4, tmpfs, XFS, and Btrfs, mode group/other write
- * bits bound POSIX ACL rights and the sticky bit protects shared ancestors.
- * Non-writable overlayfs directories are also accepted as ancestors. */
-static bool IsTrustedSimulateJsonFs(int dir_fd, bool is_final, mode_t mode)
-{
-    struct statfs fs;
-    if (fstatfs(dir_fd, &fs) < 0)
-    {
-        return false;
-    }
-    const unsigned long fs_type = (unsigned long) fs.f_type;
-    if ((fs_type == (unsigned long) EXT2_SUPER_MAGIC) ||
-        (fs_type == (unsigned long) TMPFS_MAGIC) ||
-        (fs_type == (unsigned long) XFS_SUPER_MAGIC) ||
-        (fs_type == (unsigned long) BTRFS_SUPER_MAGIC))
-    {
-        return true;
-    }
-    if (!is_final && (fs_type == (unsigned long) OVERLAYFS_SUPER_MAGIC) &&
-        !(mode & (S_IWGRP | S_IWOTH)))
-    {
-        return true;
-    }
-    Log(LOG_LEVEL_ERR,
-        "Simulated change set destination requires Linux ext2/ext3/ext4, "
-        "tmpfs, XFS, or Btrfs; non-writable overlayfs is allowed for "
-        "ancestors");
-    errno = EOPNOTSUPP;
-    return false;
-}
-
-static bool ValidateSimulateJsonDir(int dir_fd, bool is_final, uid_t euid)
-{
-    struct stat st;
-    if (fstat(dir_fd, &st) < 0)
-    {
-        return false;
-    }
-    if (!S_ISDIR(st.st_mode))
-    {
-        errno = ENOTDIR;
-        return false;
-    }
-    if (!IsTrustedSimulateJsonFs(dir_fd, is_final, st.st_mode))
-    {
-        return false;
-    }
-    if (is_final)
-    {
-        /* The final directory must be private to the effective UID. */
-        if ((st.st_uid != euid) || (st.st_mode & (S_IWGRP | S_IWOTH)))
-        {
-            errno = EACCES;
-            return false;
-        }
-        return true;
-    }
-    /* Ancestors must be owned by root or the effective UID, and any
-     * group- or world-writable ancestor must have the sticky bit set. */
-    if ((st.st_uid != 0) && (st.st_uid != euid))
-    {
-        errno = EACCES;
-        return false;
-    }
-    if ((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX))
-    {
-        errno = EACCES;
-        return false;
-    }
-    return true;
-}
-
+#ifndef __MINGW32__
 static bool IsDotComponent(const char *comp, size_t len)
 {
     return ((len == 1) && (comp[0] == '.')) ||
@@ -1394,20 +1287,13 @@ static int OpenSimulateJsonParent(const char *output_file,
         return -1;
     }
 
-    const uid_t euid = geteuid();
-    int dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd < 0)
+    const char *p = output_file + 1;
+    while (*p != '\0')
     {
-        return -1;
-    }
-
-    const char *p = output_file;
-    while (*p == '/')
-    {
-        p++;
-    }
-    for (;;)
-    {
+        while (*p == '/')
+        {
+            p++;
+        }
         const char *component = p;
         while ((*p != '\0') && (*p != '/'))
         {
@@ -1417,61 +1303,39 @@ static int OpenSimulateJsonParent(const char *output_file,
         if (IsDotComponent(component, len))
         {
             errno = EINVAL;
-            goto fail;
+            return -1;
         }
         if (len > NAME_MAX)
         {
             errno = ENAMETOOLONG;
-            goto fail;
+            return -1;
         }
-
-        const char *next = p;
-        while (*next == '/')
-        {
-            next++;
-        }
-        if (*next == '\0')
-        {
-            if (!ValidateSimulateJsonDir(dir_fd, true, euid))
-            {
-                goto fail;
-            }
-            *name_out = component;
-            return dir_fd;
-        }
-        if (!ValidateSimulateJsonDir(dir_fd, false, euid))
-        {
-            goto fail;
-        }
-
-        char name[NAME_MAX + 1];
-        memcpy(name, component, len);
-        name[len] = '\0';
-        const int next_fd = openat(dir_fd, name,
-                                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                   O_CLOEXEC);
-        if (next_fd < 0)
-        {
-            goto fail;
-        }
-        close(dir_fd);
-        dir_fd = next_fd;
-        p = next;
     }
 
-fail:
+    const char *slash = strrchr(output_file, '/');
+    *name_out = slash + 1;
+    char *parent = xstrdup(output_file);
+    parent[slash == output_file ? 1 : slash - output_file] = '\0';
+    const int dir_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     const int error = errno;
-    close(dir_fd);
+    free(parent);
     errno = error;
-    return -1;
+    return dir_fd;
 }
 
 static bool PublishChangesJsonAt(int dir_fd, const char *name,
                                  const char *document)
 {
     struct stat st;
-    if (!CanReplaceChangeReport(fstatat(dir_fd, name, &st,
-                                        AT_SYMLINK_NOFOLLOW), &st))
+    if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+    {
+        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+        {
+            errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+            return false;
+        }
+    }
+    else if (errno != ENOENT)
     {
         return false;
     }
@@ -1533,6 +1397,25 @@ static bool PublishChangesJson(const char *output_file, const char *document)
     errno = error;
     return success;
 }
+#else
+static bool PublishChangesJson(const char *output_file, const char *document)
+{
+    char *tmp_file = StringFormat("%s.%06d" CF_NEW, output_file,
+                                  rand() % 999999);
+    int fd = safe_open_create_perms(tmp_file, O_WRONLY | O_CREAT | O_EXCL,
+                                    CF_PERMS_DEFAULT);
+    const bool success = (fd >= 0) && WriteChangeReport(fd, document) &&
+                         (rename(tmp_file, output_file) == 0);
+    if (!success && (fd >= 0))
+    {
+        const int error = errno;
+        unlink(tmp_file);
+        errno = error;
+    }
+    free(tmp_file);
+    return success;
+}
+#endif
 
 /* The pinned JSON writer represents each high byte as an individual escape.
  * Restore UTF-8 sequences in its output while preserving other escapes. */
@@ -1645,15 +1528,3 @@ bool WriteChangesJson(const char *output_file)
     }
     return success;
 }
-#else
-bool WriteChangesJson(const char *output_file)
-{
-    assert(output_file != NULL);
-    Log(LOG_LEVEL_ERR,
-        "Failed to write the simulated change set to '%s': "
-        "--simulate-json is only supported on Linux",
-        output_file);
-    errno = EOPNOTSUPP;
-    return false;
-}
-#endif

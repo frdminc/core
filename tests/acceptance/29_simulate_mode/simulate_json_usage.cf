@@ -21,7 +21,7 @@ bundle agent check
     "dryrun_agent"
       string => "$(sys.cf_agent) -Kf \"$(this.promise_dirname)/simulate_json_dryrun.cf.sub\"";
 
-    linux::
+    any::
       "without_simulate"
         data => execresult_as_data(
           "$(agent) '--simulate-json=$(sys.workdir)/out.json'",
@@ -71,16 +71,8 @@ bundle agent check
           "both"
         );
 
-    !linux::
-      "unsupported_platform"
-        data => execresult_as_data(
-          "$(agent) --simulate=manifest \"--simulate-json=$(sys.workdir)/out.json\"",
-          "noshell",
-          "both"
-        );
-
   classes:
-    linux::
+    any::
       "without_simulate_rejected"
         and => {
           strcmp("$(without_simulate[exit_code])", "1"),
@@ -162,16 +154,6 @@ bundle agent check
           "dot_path_rejected",
           "dryrun_false_kept_simulate",
           "dryrun_true_kept_simulate",
-        };
-
-    !linux::
-      "ok"
-        and => {
-          strcmp("$(unsupported_platform[exit_code])", "1"),
-          regcmp(
-            "(?s).*only supported on Linux.*",
-            "$(unsupported_platform[output])"
-          ),
         };
 
   methods:

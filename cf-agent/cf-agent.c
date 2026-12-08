@@ -223,7 +223,7 @@ static const char *const HINTS[] =
     "Do not start CFEngine services as part of the bootstrap process",
     "Do not run database integrity checks and repairs at startup",
     "Run in simulate mode, either 'manifest', 'manifest-full' or 'diff'",
-    "Write simulation changes as JSON to FILE (requires --simulate; Linux)",
+    "Write simulation changes as JSON to FILE (requires --simulate)",
     NULL
 };
 
@@ -772,13 +772,8 @@ static GenericAgentConfig *CheckOpts(int argc, char **argv)
             }
             else if (StringEqual(option_name, "simulate-json"))
             {
-#ifndef __linux__
-                Log(LOG_LEVEL_ERR,
-                    "Option --simulate-json is only supported on Linux");
-                DoCleanupAndExit(EXIT_FAILURE);
-#else
                 /* The agent changes its working directory during the run. */
-                if (optarg[0] != '/')
+                if (!IsAbsoluteFileName(optarg))
                 {
                     Log(LOG_LEVEL_ERR,
                         "Invalid argument for --simulate-json, an absolute path is required, not '%s'",
@@ -787,7 +782,6 @@ static GenericAgentConfig *CheckOpts(int argc, char **argv)
                 }
                 free(SIMULATE_JSON_FILE);
                 SIMULATE_JSON_FILE = xstrdup(optarg);
-#endif
             }
             break;
         }
