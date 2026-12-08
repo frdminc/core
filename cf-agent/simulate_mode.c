@@ -27,6 +27,30 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+#ifdef __linux__
+#include <limits.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#ifndef EXT2_SUPER_MAGIC
+#define EXT2_SUPER_MAGIC 0xef53
+#endif
+#ifndef TMPFS_MAGIC
+#define TMPFS_MAGIC 0x01021994
+#endif
+#ifndef XFS_SUPER_MAGIC
+#define XFS_SUPER_MAGIC 0x58465342
+#endif
+#ifndef BTRFS_SUPER_MAGIC
+#define BTRFS_SUPER_MAGIC 0x9123683e
+#endif
+#ifndef OVERLAYFS_SUPER_MAGIC
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
+#endif
+#ifndef NAME_MAX
+#define NAME_MAX 255
+#endif
+#endif
+
 #include <logging.h>
 #include <eval_context.h>       /* ToChangesChroot() */
 #include <file_lib.h>           /* IsAbsoluteFileName() */
@@ -1146,34 +1170,51 @@ bool ManifestPkgOperations()
     return true;
 }
 
-/* Returns NULL for a path that exists neither in the changes chroot nor
- * outside of it, e.g. a file created and deleted by the same run. */
-static JsonElement *ChangedFileAsJson(const char *path)
+#ifdef __linux__
+static bool StatForChangeReport(const char *path, struct stat *st,
+                               bool *exists)
+{
+    *exists = (lstat(path, st) == 0);
+    if (*exists || (errno == ENOENT) || (errno == ENOTDIR))
+    {
+        return true;
+    }
+    Log(LOG_LEVEL_ERR, "Failed to stat '%s': %s", path, GetErrorStr());
+    return false;
+}
+
+static bool AddChangedFileToJson(JsonElement *files, const char *path)
 {
     assert(path != NULL);
 
     const char *chrooted_path = ToChangesChroot(path);
     struct stat st;
-    const bool existed = PathExists(path);
-    if (lstat(chrooted_path, &st) == -1)
+    bool existed, exists;
+    if (!StatForChangeReport(path, &st, &existed) ||
+        !StatForChangeReport(chrooted_path, &st, &exists))
     {
-        if (!existed)
-        {
-            return NULL;
-        }
-        JsonElement *file_info = JsonObjectCreate(2);
-        JsonObjectAppendString(file_info, "path", path);
-        JsonObjectAppendString(file_info, "change", "deleted");
-        return file_info;
+        return false;
+    }
+    if (!existed && !exists)
+    {
+        return true;
     }
 
     JsonElement *file_info = JsonObjectCreate(8);
     JsonObjectAppendString(file_info, "path", path);
-    JsonObjectAppendString(file_info, "change",
-                           existed ? "modified" : "created");
-    JsonObjectAppendString(file_info, "type",
-                           GetFileTypeDescription(st.st_mode));
-    return file_info;
+    if (exists)
+    {
+        JsonObjectAppendString(file_info, "change",
+                               existed ? "modified" : "created");
+        JsonObjectAppendString(file_info, "type",
+                               GetFileTypeDescription(st.st_mode));
+    }
+    else
+    {
+        JsonObjectAppendString(file_info, "change", "deleted");
+    }
+    JsonArrayAppendObject(files, file_info);
+    return true;
 }
 
 /* Appends the length-prefixed strings in #list_file (in the changes chroot)
@@ -1184,14 +1225,13 @@ static bool ReadChrootRecords(const char *list_file, Seq *records)
     assert(records != NULL);
 
     const char *path = ToChangesChroot(list_file);
-    if (access(path, F_OK) != 0)
-    {
-        return true;
-    }
-
     int fd = safe_open(path, O_RDONLY);
     if (fd == -1)
     {
+        if (errno == ENOENT)
+        {
+            return true;
+        }
         Log(LOG_LEVEL_ERR, "Failed to open '%s': %s", path, GetErrorStr());
         return false;
     }
@@ -1217,25 +1257,279 @@ static bool AddChangedFilesToJson(JsonElement *files)
     assert(files != NULL);
 
     Seq *paths = SeqNew(16, free);
-    const bool success = ReadChrootRecords(CHROOT_CHANGES_LIST_FILE, paths);
+    bool success = ReadChrootRecords(CHROOT_CHANGES_LIST_FILE, paths);
     StringSet *reported = StringSetNew();
     const size_t n_paths = SeqLength(paths);
-    for (size_t i = 0; i < n_paths; i++)
+    for (size_t i = 0; success && (i < n_paths); i++)
     {
         /* Each file should only be reported once. */
         const char *path = SeqAt(paths, i);
         if (!StringSetContains(reported, path))
         {
-            JsonElement *file_info = ChangedFileAsJson(path);
-            if (file_info != NULL)
-            {
-                JsonArrayAppendObject(files, file_info);
-            }
+            success = AddChangedFileToJson(files, path);
             StringSetAdd(reported, xstrdup(path));
         }
     }
     StringSetDestroy(reported);
     SeqDestroy(paths);
+    return success;
+}
+
+static bool CanReplaceChangeReport(int result, const struct stat *st)
+{
+    assert(st != NULL);
+
+    if (result < 0)
+    {
+        return errno == ENOENT;
+    }
+    if (S_ISREG(st->st_mode) || S_ISLNK(st->st_mode))
+    {
+        return true;
+    }
+    errno = EINVAL;
+    return false;
+}
+
+static bool WriteChangeReport(int fd, const char *document)
+{
+    const size_t length = strlen(document);
+    if (FullWrite(fd, document, length) != (ssize_t) length)
+    {
+        const int error = errno;
+        close(fd);
+        errno = error;
+        return false;
+    }
+    return close(fd) == 0;
+}
+
+/* On Linux ext2/ext3/ext4, tmpfs, XFS, and Btrfs, mode group/other write
+ * bits bound POSIX ACL rights and the sticky bit protects shared ancestors.
+ * Non-writable overlayfs directories are also accepted as ancestors. */
+static bool IsTrustedSimulateJsonFs(int dir_fd, bool is_final, mode_t mode)
+{
+    struct statfs fs;
+    if (fstatfs(dir_fd, &fs) < 0)
+    {
+        return false;
+    }
+    const unsigned long fs_type = (unsigned long) fs.f_type;
+    if ((fs_type == (unsigned long) EXT2_SUPER_MAGIC) ||
+        (fs_type == (unsigned long) TMPFS_MAGIC) ||
+        (fs_type == (unsigned long) XFS_SUPER_MAGIC) ||
+        (fs_type == (unsigned long) BTRFS_SUPER_MAGIC))
+    {
+        return true;
+    }
+    if (!is_final && (fs_type == (unsigned long) OVERLAYFS_SUPER_MAGIC) &&
+        !(mode & (S_IWGRP | S_IWOTH)))
+    {
+        return true;
+    }
+    Log(LOG_LEVEL_ERR,
+        "Simulated change set destination requires Linux ext2/ext3/ext4, "
+        "tmpfs, XFS, or Btrfs; non-writable overlayfs is allowed for "
+        "ancestors");
+    errno = EOPNOTSUPP;
+    return false;
+}
+
+static bool ValidateSimulateJsonDir(int dir_fd, bool is_final, uid_t euid)
+{
+    struct stat st;
+    if (fstat(dir_fd, &st) < 0)
+    {
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode))
+    {
+        errno = ENOTDIR;
+        return false;
+    }
+    if (!IsTrustedSimulateJsonFs(dir_fd, is_final, st.st_mode))
+    {
+        return false;
+    }
+    if (is_final)
+    {
+        /* The final directory must be private to the effective UID. */
+        if ((st.st_uid != euid) || (st.st_mode & (S_IWGRP | S_IWOTH)))
+        {
+            errno = EACCES;
+            return false;
+        }
+        return true;
+    }
+    /* Ancestors must be owned by root or the effective UID, and any
+     * group- or world-writable ancestor must have the sticky bit set. */
+    if ((st.st_uid != 0) && (st.st_uid != euid))
+    {
+        errno = EACCES;
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX))
+    {
+        errno = EACCES;
+        return false;
+    }
+    return true;
+}
+
+static bool IsDotComponent(const char *comp, size_t len)
+{
+    return ((len == 1) && (comp[0] == '.')) ||
+           ((len == 2) && (comp[0] == '.') && (comp[1] == '.'));
+}
+
+static int OpenSimulateJsonParent(const char *output_file,
+                                  const char **name_out)
+{
+    const size_t total_len = strlen(output_file);
+    if ((total_len <= 1) || (output_file[0] != '/') ||
+        (output_file[total_len - 1] == '/'))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
+    const uid_t euid = geteuid();
+    int dir_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0)
+    {
+        return -1;
+    }
+
+    const char *p = output_file;
+    while (*p == '/')
+    {
+        p++;
+    }
+    for (;;)
+    {
+        const char *component = p;
+        while ((*p != '\0') && (*p != '/'))
+        {
+            p++;
+        }
+        const size_t len = (size_t) (p - component);
+        if (IsDotComponent(component, len))
+        {
+            errno = EINVAL;
+            goto fail;
+        }
+        if (len > NAME_MAX)
+        {
+            errno = ENAMETOOLONG;
+            goto fail;
+        }
+
+        const char *next = p;
+        while (*next == '/')
+        {
+            next++;
+        }
+        if (*next == '\0')
+        {
+            if (!ValidateSimulateJsonDir(dir_fd, true, euid))
+            {
+                goto fail;
+            }
+            *name_out = component;
+            return dir_fd;
+        }
+        if (!ValidateSimulateJsonDir(dir_fd, false, euid))
+        {
+            goto fail;
+        }
+
+        char name[NAME_MAX + 1];
+        memcpy(name, component, len);
+        name[len] = '\0';
+        const int next_fd = openat(dir_fd, name,
+                                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                   O_CLOEXEC);
+        if (next_fd < 0)
+        {
+            goto fail;
+        }
+        close(dir_fd);
+        dir_fd = next_fd;
+        p = next;
+    }
+
+fail:
+    const int error = errno;
+    close(dir_fd);
+    errno = error;
+    return -1;
+}
+
+static bool PublishChangesJsonAt(int dir_fd, const char *name,
+                                 const char *document)
+{
+    struct stat st;
+    if (!CanReplaceChangeReport(fstatat(dir_fd, name, &st,
+                                        AT_SYMLINK_NOFOLLOW), &st))
+    {
+        return false;
+    }
+
+    static const unsigned int MAX_TMP_ATTEMPTS = 32;
+    char *tmp_name = NULL;
+    int fd = -1;
+    for (unsigned int attempt = 0; attempt < MAX_TMP_ATTEMPTS; attempt++)
+    {
+        free(tmp_name);
+        tmp_name = StringFormat(".cf-simjson.%lu.%u.%04x" CF_NEW,
+                                (unsigned long) getpid(), attempt,
+                                (unsigned int) rand() & 0xffffU);
+        if (StringEqual(tmp_name, name))
+        {
+            fd = -1;
+            errno = EEXIST;
+            continue;
+        }
+        fd = openat(dir_fd, tmp_name,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    CF_PERMS_DEFAULT);
+        if ((fd >= 0) || (errno != EEXIST))
+        {
+            break;
+        }
+    }
+
+    const bool success = (fd >= 0) && WriteChangeReport(fd, document) &&
+                         (renameat(dir_fd, tmp_name, dir_fd, name) == 0);
+    if (!success && (fd >= 0))
+    {
+        const int error = errno;
+        if (unlinkat(dir_fd, tmp_name, 0) < 0)
+        {
+            Log(LOG_LEVEL_ERR,
+                "Failed to remove temporary report '%s': %s",
+                tmp_name, GetErrorStr());
+        }
+        errno = error;
+    }
+    const int error = errno;
+    free(tmp_name);
+    errno = error;
+    return success;
+}
+
+static bool PublishChangesJson(const char *output_file, const char *document)
+{
+    const char *name = NULL;
+    const int dir_fd = OpenSimulateJsonParent(output_file, &name);
+    if (dir_fd < 0)
+    {
+        return false;
+    }
+    const bool success = PublishChangesJsonAt(dir_fd, name, document);
+    const int error = errno;
+    close(dir_fd);
+    errno = error;
     return success;
 }
 
@@ -1261,33 +1555,30 @@ bool WriteChangesJson(const char *output_file)
     JsonDestroy(json);
     char *document = StringWriterClose(writer);
 
-    /* Written to a new file which is then renamed into place, so that an
-     * existing file or link at #output_file is replaced, not written
-     * through. */
-    char *tmp_file =
-        StringFormat("%s.%06d" CF_NEW, output_file, rand() % 999999);
-    bool success = false;
-    int fd = safe_open_create_perms(tmp_file, O_WRONLY | O_CREAT | O_EXCL,
-                                    CF_PERMS_DEFAULT);
-    if (fd != -1)
-    {
-        const size_t document_len = strlen(document);
-        success =
-            (FullWrite(fd, document, document_len) == (ssize_t) document_len);
-        success = ((close(fd) == 0) && success);
-        success = (success && (rename(tmp_file, output_file) == 0));
-    }
+    const bool success = PublishChangesJson(output_file, document);
+    const int error = errno;
     if (!success)
     {
         Log(LOG_LEVEL_ERR,
             "Failed to write the simulated change set to '%s': %s",
             output_file, GetErrorStr());
-        if (fd != -1)
-        {
-            unlink(tmp_file);
-        }
     }
-    free(tmp_file);
     free(document);
+    if (!success)
+    {
+        errno = error;
+    }
     return success;
 }
+#else
+bool WriteChangesJson(const char *output_file)
+{
+    assert(output_file != NULL);
+    Log(LOG_LEVEL_ERR,
+        "Failed to write the simulated change set to '%s': "
+        "--simulate-json is only supported on Linux",
+        output_file);
+    errno = EOPNOTSUPP;
+    return false;
+}
+#endif
