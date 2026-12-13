@@ -2,6 +2,7 @@
 
 #include <cf3.defs.h>
 #include <files_lib.h>
+#include <item_lib.h>
 #include <misc_lib.h>                                          /* xsnprintf */
 #include <prototypes3.h>                                      /* LinkOrCopy */
 
@@ -13,6 +14,7 @@ char CFWORKDIR[CF_BUFSIZE];
 
 char FILE_NAME[CF_BUFSIZE];
 char FILE_NAME_EMPTY[CF_BUFSIZE];
+char FILE_NAME_JOIN[CF_BUFSIZE];
 
 static void tests_setup(void)
 {
@@ -21,6 +23,7 @@ static void tests_setup(void)
 
     xsnprintf(FILE_NAME, CF_BUFSIZE, "%s/cfengine_file_test", CFWORKDIR);
     xsnprintf(FILE_NAME_EMPTY, CF_BUFSIZE, "%s/cfengine_file_test_empty", CFWORKDIR);
+    xsnprintf(FILE_NAME_JOIN, CF_BUFSIZE, "%s/cfengine_file_test_join", CFWORKDIR);
 }
 
 static void tests_teardown(void)
@@ -172,6 +175,32 @@ void test_link_or_copy_fallback(void)
     }
 }
 
+/* With edit_defaults => { recognize_join => "true" }, an empty line in the
+ * file being edited used to make LoadFileAsItemList() look at line[-1]:
+ * the offset of the last character was computed as strlen(line) - 1, which
+ * underflows for "". Fails under AddressSanitizer without the guard. */
+void test_load_file_as_item_list_join_empty_line(void)
+{
+    bool res = FileWriteOver(FILE_NAME_JOIN, "one\n\ntwo\n");
+    assert_true(res);
+
+    EditDefaults edits = { 0 };
+    edits.joinlines = true;
+
+    Item *list = NULL;
+    assert_true(LoadFileAsItemList(&list, FILE_NAME_JOIN, edits, false));
+
+    assert_true(list != NULL);
+    assert_string_equal(list->name, "one");
+    assert_true(list->next != NULL);
+    assert_string_equal(list->next->name, "");
+    assert_true(list->next->next != NULL);
+    assert_string_equal(list->next->next->name, "two");
+    assert_true(list->next->next->next == NULL);
+
+    DeleteItemList(list);
+}
+
 int main()
 {
     PRINT_TEST_BANNER();
@@ -186,6 +215,7 @@ int main()
             unit_test(test_file_read_invalid),
             unit_test(test_link_or_copy_symlink_and_hardlink),
             unit_test(test_link_or_copy_fallback),
+            unit_test(test_load_file_as_item_list_join_empty_line),
         };
 
     int ret = run_tests(tests);
