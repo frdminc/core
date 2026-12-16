@@ -1,0 +1,117 @@
+name: Core re-pin Arm gate
+
+on:
+  push:
+    branches:
+      - ci-gate/core-repin-arm-403faf88f
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CORE_SHA: 403faf88f83ecac541cb435c91fb8c99ae2f96b6
+      LIBNTECH_SHA: e7f582f0e7e5a8e8a55164d08936b112ca8122d4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 403faf88f83ecac541cb435c91fb8c99ae2f96b6
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the source commits
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+          test "$(git rev-parse HEAD:libntech)" = "$LIBNTECH_SHA"
+          git config submodule.libntech.url https://github.com/frdminc/libntech.git
+          git submodule update --init libntech
+          test "$(git -C libntech rev-parse HEAD)" = "$LIBNTECH_SHA"
+
+      - name: Build the Ubuntu gate image
+        run: |
+          docker build --platform linux/arm64 -t core-repin-arm-gate - <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          RUN apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends -y \
+              build-essential git libtool autoconf automake bison flex pkg-config libssl-dev libpcre2-dev \
+              libbison-dev libacl1-dev lmdb-utils liblmdb-dev libpam0g-dev libyaml-dev libxml2-dev \
+              librsync-dev python3 which procps diffutils iproute2 ca-certificates \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+
+      - name: Run the offline debug gate as root
+        run: |
+          output="$RUNNER_TEMP/core-arm-gate"
+          mkdir -p "$output"
+          docker run --rm -i --network none --user 0:0 \
+            -e CORE_SHA -e LIBNTECH_SHA -e USER=root -e HOME=/root \
+            -e "GATE_RUN_ID=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$output:/out" core-repin-arm-gate \
+            bash -se <<'GATE'
+          set -o pipefail
+          reached_done=0
+          gate_result() {
+            local rc=$?
+            {
+              printf 'proto=2\nname=%s\nrun_id=%s\n' "$CORE_SHA" "$GATE_RUN_ID"
+              printf 'gate_exit=%s\nreached_done=%s\n' "$rc" "$reached_done"
+              cat /out/phases
+            } > /out/RESULT.tmp
+            mv /out/RESULT.tmp /out/RESULT
+            cat /out/RESULT
+          }
+          : > /out/phases
+          trap gate_result EXIT
+
+          test "$(id -u)" = 0
+          test "$(uname -m)" = aarch64
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:24.04
+          printf 'Image %s %s, uid %s\n' "$PRETTY_NAME" "$(uname -m)" "$(id -u)"
+
+          cp -R /src /build
+          cd /build
+          git config --global --add safe.directory /build
+          git config --global --add safe.directory /build/libntech
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+          test "$(git -C libntech rev-parse HEAD)" = "$LIBNTECH_SHA"
+
+          NO_CONFIGURE=1 ./autogen.sh > /out/autogen.log 2>&1
+          ./configure --prefix=/var/cfengine --enable-debug > /out/configure.log 2>&1
+          make -j3 > /out/build.log 2>&1
+
+          unit_rc=0
+          make -C tests/unit check > /out/unit-check.log 2>&1 || unit_rc=$?
+          printf 'phase.unit_check_rc=%s\n' "$unit_rc" >> /out/phases
+          grep -E '^All [0-9]+ tests passed$|^(FAIL|ERROR|XPASS):' /out/unit-check.log | tail -10 || true
+
+          simulate_rc=0
+          (cd tests/unit && ./simulate_mode_test) > /out/simulate-mode.log 2>&1 || simulate_rc=$?
+          printf 'phase.simulate_test_rc=%s\n' "$simulate_rc" >> /out/phases
+          grep -E '^All [0-9]+ tests passed$' /out/simulate-mode.log || true
+
+          make install > /out/install.log 2>&1
+          ln -sf /usr/bin/diff /var/cfengine/bin/diff
+          mkdir -p /tmp/wd
+          cd tests/acceptance
+          acceptance_rc=0
+          ./testall --gainroot=env --bindir=/var/cfengine/bin --base-workdir=/tmp/wd 29_simulate_mode/ \
+            > /out/acceptance.log 2>&1 || acceptance_rc=$?
+          printf 'phase.acceptance_rc=%s\n' "$acceptance_rc" >> /out/phases
+          grep -E '^(Passed tests|Failed tests|Skipped tests|Total tests):' /out/acceptance.log || true
+
+          reached_done=1
+          test "$unit_rc:$simulate_rc:$acceptance_rc" = 0:0:0
+          GATE
+
+      - name: Preserve gate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-arm-gate
+          path: ${{ runner.temp }}/core-arm-gate/
+          if-no-files-found: warn
+          retention-days: 7
