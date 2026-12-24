@@ -855,6 +855,41 @@ static void test_from_container_numbers(void)
     BufferDestroy(doc);
 }
 
+static void test_join()
+{
+    char *str = RlistJoin(NULL, ",");
+    assert_string_equal(str, "");
+    free(str);
+
+    Rlist *list = NULL;
+    RlistAppendScalar(&list, "a");
+
+    str = RlistJoin(list, ",");
+    assert_string_equal(str, "a");
+    free(str);
+
+    RlistAppendScalar(&list, "b");
+    RlistAppendScalar(&list, "c");
+
+    str = RlistJoin(list, ",");
+    assert_string_equal(str, "a,b,c");
+    free(str);
+
+    str = RlistJoin(list, ", ");
+    assert_string_equal(str, "a, b, c");
+    free(str);
+
+    str = RlistJoin(list, "");
+    assert_string_equal(str, "abc");
+    free(str);
+
+    str = RlistJoin(list, NULL);
+    assert_string_equal(str, "abc");
+    free(str);
+
+    RlistDestroy(list);
+}
+
 int main()
 {
     PRINT_TEST_BANNER();
@@ -893,6 +928,7 @@ int main()
         unit_test(test_rval_write_quoted),
         unit_test(test_rval_write_raw),
         unit_test(test_key_in_ignore_case),
+        unit_test(test_join),
     };
 
     return run_tests(tests);

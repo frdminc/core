@@ -152,7 +152,7 @@ static const char *const HINTS[] =
 {
     "Print the help message",
     "Enable debugging output",
-    "Output verbose information about the behaviour of cf-execd",
+    "Output verbose information about the behaviour of cf-execd and run in foreground",
     "All talk and no action mode - make no changes, only inform of promises not kept",
     "Output the version of the software",
     "Specify an alternative input file than the default. This option is overridden by FILE if supplied as argument.",
@@ -179,6 +179,10 @@ static const char *const HINTS[] =
 int main(int argc, char *argv[])
 {
     GenericAgentConfig *config = CheckOpts(argc, argv);
+    if (!NO_FORK)
+    {
+        CloseInheritedFDs();
+    }
     bool force_repair = CheckDBRepairFlagFile();
     if (force_repair || PERFORM_DB_CHECK)
     {
@@ -206,7 +210,8 @@ int main(int argc, char *argv[])
 
     ExecConfig *exec_config = ExecConfigNew(!ONCE, ctx, policy);
     ExecdConfig *execd_config = ExecdConfigNew(ctx, policy);
-    SetFacility(execd_config->log_facility);
+    SetFacility(execd_config->log_facility,
+                execd_config->log_facility_is_secret);
 
 #ifdef __MINGW32__
     if (WINSERVICE)
@@ -295,7 +300,7 @@ static GenericAgentConfig *CheckOpts(int argc, char **argv)
 
         case 'v':
             LogSetGlobalLevel(LOG_LEVEL_VERBOSE);
-            NO_FORK = true; // TODO: really?
+            NO_FORK = true;
             break;
 
         case 'g':
@@ -1053,7 +1058,8 @@ static bool ScheduleRun(EvalContext *ctx, Policy **policy, GenericAgentConfig *c
         }
 #endif
 
-        SetFacility((*execd_config)->log_facility);
+        SetFacility((*execd_config)->log_facility,
+                    (*execd_config)->log_facility_is_secret);
     }
     else
     {

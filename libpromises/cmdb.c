@@ -35,6 +35,8 @@
 #include <eval_context.h>       /* EvalContext*() */
 #include <class.h>              /* Class */
 #include <files_names.h>        /* JoinPaths() */
+#include <rlist.h>              /* RvalNewSecret() */
+#include <variable.h>           /* VARIABLE_TAG_SECRET */
 
 #include <host_data.h>
 #include <cmdb.h>
@@ -388,8 +390,9 @@ static bool AddCMDBVariable(EvalContext *ctx, const char *key, const VarRef *ref
     {
         assert(JsonGetPrimitiveType(data) != JSON_PRIMITIVE_TYPE_NULL);
         char *value = JsonPrimitiveToString(data);
-        Log(LOG_LEVEL_VERBOSE, "Installing CMDB variable '%s=%s'",
-            address, value);
+        Log(LOG_LEVEL_VERBOSE, "Installing CMDB variable '%s=%s'", address,
+            StringSetContains(tags, VARIABLE_TAG_SECRET)
+                ? RvalScalarValue(RvalNewSecret()) : value);
         ret = EvalContextVariablePutTagsSetWithComment(ctx, ref, value, CF_DATA_TYPE_STRING,
                                                        tags, comment);
         free(value);

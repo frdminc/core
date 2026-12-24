@@ -98,7 +98,7 @@ static const char *const HINTS[] =
     "Print basic information about actions being taken",
     "Log timestamps on each line of log output",
     "Print the man page",
-    "Output verbose information about the behaviour of the agent",
+    "Output verbose information about the behaviour of the agent and run in foreground",
     "Output the version of the software",
     NULL
 };
@@ -265,6 +265,10 @@ static void CheckPolicyUpdates(EvalContext *ctx, Policy **policy, GenericAgentCo
 int main(int argc, char *argv[])
 {
     GenericAgentConfig *config = CheckOpts(argc, argv);
+    if (!NO_FORK)
+    {
+        CloseInheritedFDs();
+    }
     EvalContext *ctx = EvalContextNew();
     GenericAgentConfigApply(ctx, config);
 

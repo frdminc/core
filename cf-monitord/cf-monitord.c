@@ -42,6 +42,7 @@
 #include <loading.h>
 #include <cleanup.h>
 #include <file_lib.h>           /* FILE_SEPARATOR */
+#include <exec_tools.h>         /* CloseInheritedFDs() */
 
 typedef enum
 {
@@ -108,8 +109,8 @@ static const struct option OPTIONS[] =
 static const char *const HINTS[] =
 {
     "Print the help message",
-    "Enable debugging output",
-    "Output verbose information about the behaviour of cf-monitord",
+    "Enable debugging output and run in foreground",
+    "Output verbose information about the behaviour of cf-monitord and run in foreground",
     "All talk and no action mode - make no changes, only inform of promises not kept",
     "Output the version of the software",
     "Ignore system lock",
@@ -131,6 +132,10 @@ static const char *const HINTS[] =
 int main(int argc, char *argv[])
 {
     GenericAgentConfig *config = CheckOpts(argc, argv);
+    if (!NO_FORK)
+    {
+        CloseInheritedFDs();
+    }
     EvalContext *ctx = EvalContextNew();
     GenericAgentConfigApply(ctx, config);
 
@@ -298,6 +303,7 @@ static void KeepPromises(EvalContext *ctx, const Policy *policy)
 
             VarRef *ref = VarRefParseFromScope(cp->lval, "control_monitor");
             const void *value = EvalContextVariableGetPlaintext(ctx, ref, NULL);
+            const bool value_is_secret = EvalContextVariableIsTaggedSecret(ctx, ref);
             VarRefDestroy(ref);
             if (!value)
             {
@@ -326,7 +332,7 @@ static void KeepPromises(EvalContext *ctx, const Policy *policy)
 
             if (StringEqual(cp->lval, CFM_CONTROLBODY[MONITOR_CONTROL_MONITOR_FACILITY].lval))
             {
-                SetFacility(value);
+                SetFacility(value, value_is_secret);
                 continue;
             }
         }
