@@ -180,6 +180,36 @@ static void LogCMDBVariableScope(const char *key, const VarRef *ref)
 }
 
 /**
+ * Whether a 'variables' entry carries the secret tag. Malformed entries are
+ * not secret here; they are rejected later without printing their values.
+ */
+static bool IsCMDBEntrySecret(const JsonElement *entry)
+{
+    assert(entry != NULL);
+
+    if (JsonGetType(entry) != JSON_TYPE_OBJECT)
+    {
+        return false;
+    }
+    const JsonElement *const tags = JsonObjectGet(entry, "tags");
+    if (tags == NULL || JsonGetType(tags) != JSON_TYPE_ARRAY)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < JsonLength(tags); i++)
+    {
+        const JsonElement *const tag = JsonAt(tags, i);
+        if (JsonGetElementType(tag) == JSON_ELEMENT_TYPE_PRIMITIVE
+            && JsonGetPrimitiveType(tag) == JSON_PRIMITIVE_TYPE_STRING
+            && StringEqual(JsonPrimitiveGetAsString(tag), VARIABLE_TAG_SECRET))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Reject a single CMDB entry containing unresolved variable references,
  * naming the entry that was rejected.
  *
@@ -223,7 +253,15 @@ static bool CheckCMDBEntryForUnexpandedVars(JsonElement *entry,
      * each records what it found before doing so. */
     assert((offender.value != NULL) || (offender.key != NULL));
 
-    if (offender.value != NULL)
+    /* Neither the value nor a nested key of a secret may be logged. */
+    if (IsCMDBEntrySecret(entry))
+    {
+        Log(LOG_LEVEL_ERR,
+            "Invalid '%s' CMDB data in '%s', cannot contain variable"
+            " references (in secret entry '%s')",
+            section, file_path, key);
+    }
+    else if (offender.value != NULL)
     {
         Log(LOG_LEVEL_ERR,
             "Invalid '%s' CMDB data in '%s', cannot contain variable"
